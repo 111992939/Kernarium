@@ -1,0 +1,170 @@
+name: build-ksu-kernel
+
+# 在 GitHub 的 macOS(Apple Silicon) runner 上，为 Andarium 编译带 KernelSU 的
+# Android 内核（android-6.18 产品线，arm64, 4KiB 页）。
+#
+# 触发：Actions 页面手动 Run workflow。
+# 产物：android-6.18-arm64-4k-<date>-<ver>-ksu/ 目录（vmlinux + System.map +
+#       config + kernel.release + modules.builtin*），以及 kernelsu 相关日志。
+#
+# 重要前提（见 README.md）：
+#   * Kbuild 目标为 ARCH=um SUBARCH=arm64 UML_HOST_OS=Darwin（Mach-O），
+#     必须用 macOS runner，Linux runner 编不出来。
+#   * 内核源码树必须在大小写敏感的 APFS 卷上，故先建 case-sensitive DMG。
+#   * 上游把 CONFIG_MODULES 列入 android-forbidden-options.txt，这里要在 fork 里
+#     按 KSU_MODE 处理。
+
+on:
+  workflow_dispatch:
+    inputs:
+      ksu_mode:
+        description: 'KSU 集成方式：builtin=编进内核(CONFIG_KSU=y) / lkm=另编 kernelsu.ko'
+        required: true
+        default: 'builtin'
+        type: choice
+        options: ['builtin', 'lkm']
+      ksu_ref:
+        description: 'KernelSU 分支/tag'
+        required: true
+        default: 'main'
+      build_jobs:
+        description: '并行编译任务数'
+        required: true
+        default: '6'
+
+concurrency:
+  group: ksu-kernel-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-14          # Apple Silicon (arm64)，自带 Xcode / clang / LLD
+    timeout-minutes: 350       # GitHub 单个 job 上限 6 小时，留足余量
+
+    env:
+      KSU_MODE: ${{ inputs.ksu_mode }}
+      KSU_REF: ${{ inputs.ksu_ref }}
+      JOBS: ${{ inputs.build_jobs }}
+      LANG: en_US.UTF-8
+      LC_ALL: en_US.UTF-8
+
+    steps:
+      # ---------- 1. 取源码到大小写敏感的卷 ----------
+      - name: Checkout Kernarium (fork)
+        uses: actions/checkout@v4
+        with:
+          path: Kernarium-src
+
+      - name: Create case-sensitive APFS volume
+        run: |
+          set -euo pipefail
+          hdiutil create -size 45g -fs "Case-sensitive APFS" -volname kernsrc /tmp/kernsrc.dmg
+          hdiutil attach /tmp/kernsrc.dmg -mountpoint /Volumes/kernsrc
+          mkdir -p /Volumes/kernsrc/Kernarium
+          # 用 rsync 排除 .git 之外的构建产物
+          rsync -a --delete Kernarium-src/ /Volumes/kernsrc/Kernarium/
+          cd /Volumes/kernsrc/Kernarium
+          git rev-parse --short HEAD
+
+      - name: Install host tools
+        run: |
+          set -euo pipefail
+          brew install cmake pahole elfutils 2>/dev/null || brew install cmake pahole
+          which pahole && pahole --version
+          xcrun --sdk macosx --show-sdk-version
+          clang --version | head -1
+          ld.lld --version | head -1 || true
+
+      # ---------- 2. 把 CONFIG_MODULES 从禁用清单里去掉（仅 lkm 模式） ----------
+      - name: Relax forbidden CONFIG_MODULES (lkm mode only)
+        working-directory: /Volumes/kernsrc/Kernarium
+        run: |
+          set -euo pipefail
+          f=kernel/mainline-6.18/config/android-forbidden-options.txt
+          if [ "$KSU_MODE" = "lkm" ]; then
+            sed -i '' '/^CONFIG_MODULES$/d' "$f"
+            echo "removed CONFIG_MODULES from forbidden list"
+          fi
+          grep -c . "$f" || true
+
+      # ---------- 3. 准备内核源码（上游 pinned stable 6.18 + 补丁系列） ----------
+      - name: Prepare pinned kernel source
+        working-directory: /Volumes/kernsrc/Kernarium
+        run: |
+          set -euo pipefail
+          cp kernel/mainline-6.18/source-location.conf.example \
+             kernel/mainline-6.18/source-location.conf
+          sed -i '' "s#^UML_KERNEL_SOURCE_DIR=.*#UML_KERNEL_SOURCE_DIR=\"/Volumes/kernsrc/linux-src\"#" \
+             kernel/mainline-6.18/source-location.conf || true
+          cat kernel/mainline-6.18/source-location.conf
+          mkdir -p /Volumes/kernsrc/linux-src
+          # 首次会克隆 Linux stable（较慢，约 10–25 分钟）
+          sh kernel/mainline-6.18/scripts/prepare-source.sh --cache /Volumes/kernsrc/kernel-cache
+
+      # ---------- 4. 集成 KernelSU ----------
+      - name: Apply KernelSU
+        working-directory: /Volumes/kernsrc/Kernarium
+        run: |
+          set -euo pipefail
+          sh "$GITHUB_WORKSPACE/Kernarium-src/.github/scripts/apply-ksu.sh" \
+             "$KSU_MODE" "$KSU_REF" /Volumes/kernsrc/Kernarium
+
+      # ---------- 5. 构建 Android 内核 ----------
+      - name: Build android kernel
+        working-directory: /Volumes/kernsrc/Kernarium
+        run: |
+          set -euo pipefail
+          mkdir -p /Volumes/kernsrc/out
+          export UML_KERNEL_MAKE=make
+          export UML_KERNEL_JOBS="$JOBS"
+          sh kernel/mainline-6.18/build/build-kernel.sh \
+             --product android --slice arm64 \
+             --build /Volumes/kernsrc/out --jobs "$JOBS" 2>&1 | tee /tmp/build.log | tail -40
+
+      # ---------- 6. 打包产物 ----------
+      - name: Package artifact
+        run: |
+          set -euo pipefail
+          cd /Volumes/kernsrc/out
+          ls -l
+          # 上游 publish-artifact.py 生成规范目录；失败则手工整理
+          ROOT=/Volumes/kernsrc/Kernarium
+          . "$ROOT/kernel/mainline-6.18/source-location.conf"
+          RELID="$(date -u +%Y%m%d)-${KSU_MODE}-ksu"
+          python3 "$ROOT/kernel/mainline-6.18/build/publish-artifact.py" \
+             --source "$UML_KERNEL_SOURCE_DIR" \
+             --build /Volumes/kernsrc/out \
+             --product android --slice arm64 \
+             --output-root /Volumes/kernsrc/artifact \
+             --release-id "$RELID" \
+             --objcopy "$(xcrun --find llvm-objcopy)" || {
+               echo "publish-artifact.py 失败，使用手工打包"
+               DEST=/Volumes/kernsrc/artifact/android-6.18-arm64-4k-$RELID
+               mkdir -p "$DEST/kernel"
+               ls /Volumes/kernsrc/out
+               cp -R /Volumes/kernsrc/out/kernel/. "$DEST/kernel/" 2>/dev/null \
+                 || cp -R /Volumes/kernsrc/out/. "$DEST/kernel/" 2>/dev/null || true
+             }
+          find /Volumes/kernsrc/artifact -maxdepth 2 -type f | head -20
+
+      - name: Upload kernel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ksu-android-kernel
+          path: /Volumes/kernsrc/artifact
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: |
+            /tmp/build.log
+            /Volumes/kernsrc/Kernarium/kernel/mainline-6.18/config/*.fragment
+          retention-days: 7
+
+      - name: Detach volume
+        if: always()
+        run: hdiutil detach /Volumes/kernsrc || true
